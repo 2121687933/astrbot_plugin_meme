@@ -1,0 +1,757 @@
+"""表情包：会攒表情，也会看场合发一张。"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import random
+import time
+from pathlib import Path
+
+from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.message_components import Image, Plain
+from astrbot.api.star import Context, Star, register
+
+from .memekit import collect, emotion, importer
+from .memekit.store import MemeStore
+
+PLUGIN_NAME = "astrbot_plugin_meme"
+DEFAULT_KEEP = 500
+DEFAULT_PROBABILITY = 0.12
+DEFAULT_COOLDOWN = 180
+MAX_LIST = 20
+TEMP_TTL = 1800
+
+
+def _data_root(name: str) -> Path:
+    candidates = []
+    try:
+        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+
+        candidates.append(Path(get_astrbot_data_path()) / "plugin_data" / name)
+    except Exception:
+        pass
+    try:
+        from astrbot.api.star import StarTools
+
+        candidates.append(Path(StarTools.get_data_dir(name)))
+    except Exception:
+        pass
+    candidates.append(Path(__file__).resolve().parent / "data")
+    for path in candidates:
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            return path
+        except Exception:
+            continue
+    return Path.cwd() / "data"
+
+
+def _message_chain(components):
+    for module_name in (
+        "astrbot.api.event",
+        "astrbot.core.message.message_event_result",
+        "astrbot.core.message.message_chain",
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except Exception:
+            continue
+        factory = getattr(module, "MessageChain", None)
+        if factory is None:
+            continue
+        try:
+            return factory(chain=list(components))
+        except TypeError:
+            try:
+                return factory(list(components))
+            except Exception:
+                continue
+    raise RuntimeError("构造不了消息链")
+
+
+def _comp_type(component) -> str:
+    raw = getattr(component, "type", "")
+    if hasattr(raw, "value"):
+        raw = raw.value
+    return str(raw or "").lower()
+
+
+def _image_comp(path: Path):
+    try:
+        return Image(file=str(path))
+    except TypeError:
+        pass
+    try:
+        return Image.fromFileSystem(str(path))
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"构造图片消息失败：{exc}") from exc
+
+
+class _RawImage:
+    """把 get_msg 回包里的图片段包成组件的样子，好复用同一套下载逻辑。"""
+
+    type = "image"
+
+    def __init__(self, file: str = "", url: str = "", path: str = ""):
+        self.file = file
+        self.url = url
+        self.path = path
+
+
+class ImageMessageFilter(filter.CustomFilter):
+    """只对带图的消息生效，普通聊天不打扰。"""
+
+    def filter(self, event: AstrMessageEvent, cfg) -> bool:
+        return bool(collect.iter_images(event))
+
+
+@register(
+    PLUGIN_NAME,
+    "大肥鱼",
+    "会攒表情包，也会看场合甩一张",
+    "1.0.0",
+)
+class MemePlugin(Star):
+    def __init__(self, context: Context, config: dict | None = None):
+        super().__init__(context)
+        self.config = config if isinstance(config, dict) else {}
+        self.data_dir = _data_root(PLUGIN_NAME)
+        self.temp_dir = self.data_dir / "temp"
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        self.store = MemeStore(self.data_dir, keep=int(self._cfg("keep_memes", DEFAULT_KEEP)))
+        self.rng = random.Random()
+        self._cooldown: dict[str, float] = {}
+        self._collecting: set[str] = set()
+        self._last_cleanup = 0.0
+
+    # ---------- 配置 ----------
+
+    def _cfg(self, key: str, default=None):
+        try:
+            value = self.config.get(key, default)
+        except Exception:
+            value = default
+        return default if value is None else value
+
+    def _probability(self) -> float:
+        try:
+            value = float(self._cfg("auto_probability", DEFAULT_PROBABILITY))
+        except (TypeError, ValueError):
+            value = DEFAULT_PROBABILITY
+        return max(0.0, min(value, 1.0))
+
+    def _collect_probability(self) -> float:
+        try:
+            value = float(self._cfg("collect_probability", 0.15))
+        except (TypeError, ValueError):
+            value = 0.15
+        return max(0.0, min(value, 1.0))
+
+    def _cooldown_sec(self) -> float:
+        try:
+            value = float(self._cfg("cooldown_sec", DEFAULT_COOLDOWN))
+        except (TypeError, ValueError):
+            value = DEFAULT_COOLDOWN
+        return max(0.0, min(value, 86400.0))
+
+    def _image_mb(self) -> float:
+        try:
+            value = float(self._cfg("image_max_mb", 8))
+        except (TypeError, ValueError):
+            value = 8.0
+        return max(0.2, min(value, 64.0))
+
+    # ---------- 权限 ----------
+
+    def _is_allowed(self, event: AstrMessageEvent) -> bool:
+        try:
+            if event.is_admin():
+                return True
+        except Exception:
+            pass
+        if bool(self._cfg("admin_only", False)):
+            return False
+        users = self._id_list("allowed_users")
+        groups = self._id_list("allowed_groups")
+        if not users and not groups:
+            return True
+        try:
+            sender = str(event.get_sender_id() or "")
+        except Exception:
+            sender = ""
+        try:
+            group = str(event.get_group_id() or "")
+        except Exception:
+            group = ""
+        return (sender and sender in users) or (group and group in groups)
+
+    def _import_dirs(self) -> list[Path]:
+        """要扫的本地表情目录：配置里写了就用配置，没写就自己猜 QQ 的缓存位置。"""
+
+        raw = self._cfg("import_dirs", [])
+        if isinstance(raw, str):
+            raw = [part for part in raw.replace("，", ",").split(",")]
+        wanted = [str(p).strip() for p in (raw or []) if str(p).strip()]
+        if wanted:
+            return [Path(p) for p in wanted]
+        return importer.discover_dirs()
+
+    def _id_list(self, key: str) -> set[str]:
+        raw = self._cfg(key, [])
+        if isinstance(raw, str):
+            raw = [part for part in raw.replace("，", ",").split(",")]
+        out: set[str] = set()
+        for item in raw or []:
+            text = str(item).strip()
+            if text:
+                out.add(text)
+        return out
+
+    # ---------- 工具 ----------
+
+    def _umo(self, event: AstrMessageEvent) -> str:
+        return str(getattr(event, "unified_msg_origin", "") or "")
+
+    def _args(self, event: AstrMessageEvent, command: str) -> str:
+        text = str(getattr(event, "message_str", "") or "").strip()
+        if not text:
+            return ""
+        parts = text.split(None, 1)
+        head = parts[0].lstrip("/").strip()
+        if head == command or head in self._aliases_of(command):
+            return parts[1].strip() if len(parts) > 1 else ""
+        if len(parts) > 1:
+            return parts[1].strip()
+        return ""
+
+    @staticmethod
+    def _aliases_of(command: str) -> set[str]:
+        return {
+            "存表情": {"memestore", "收藏表情"},
+            "发表情": {"memesend", "来张表情"},
+            "表情包": {"memelist"},
+            "删表情": {"memerm"},
+            "表情帮助": {"memehelp"},
+            "表情配置": {"memeinfo"},
+        }.get(command, set())
+
+    async def _send(self, event: AstrMessageEvent, umo: str, chain) -> None:
+        try:
+            sender = getattr(event, "send", None)
+            if callable(sender):
+                await sender(chain)
+                return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[表情包] event.send 失败：%s", exc)
+        try:
+            await self.context.send_message(umo, chain)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[表情包] context.send_message 失败：%s", exc)
+
+    def _maybe_clean(self) -> None:
+        moment = time.time()
+        if moment - self._last_cleanup < 300:
+            return
+        self._last_cleanup = moment
+        collect.cleanup(self.temp_dir, TEMP_TTL)
+
+    async def _save_from_event(
+        self,
+        event: AstrMessageEvent,
+        comps: list,
+        *,
+        emotion_key: str = "",
+        desc: str = "",
+        source: str = "",
+    ) -> tuple[object | None, bool, str]:
+        """把消息里的第一张图收进库，返回 (表情, 是否新建, 提示语)。"""
+
+        for comp in comps:
+            try:
+                path = await collect.resolve_image(
+                    comp,
+                    self.temp_dir,
+                    max_mb=self._image_mb(),
+                    log=lambda msg: logger.info("[表情包] %s", msg),
+                )
+                normal = collect.normalize_file(path, self.temp_dir)
+                meme, created = self.store.add(
+                    normal,
+                    emotion=emotion_key,
+                    desc=desc,
+                    source=source,
+                )
+                if meme is None:
+                    continue
+                if created:
+                    return meme, True, ""
+                return meme, False, ""
+            except collect.ImageError as exc:
+                return None, False, str(exc)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[表情包] 收图出错：%s", exc)
+                return None, False, "这张图没存下来"
+        return None, False, "没看到图片"
+
+    async def _reply_images_async(self, event: AstrMessageEvent) -> list:
+        """从被引用的那条消息里把图片找出来。"""
+
+        try:
+            chain = getattr(event.message_obj, "message", None) or []
+        except Exception:
+            return []
+        ident = ""
+        for comp in chain:
+            if _comp_type(comp) in {"reply", "quote"}:
+                ident = str(
+                    getattr(comp, "id", "") or getattr(comp, "message_id", "") or getattr(comp, "seq", "") or ""
+                ).strip()
+                break
+        if not ident:
+            return []
+
+        raw = await self._call_action(event, "get_msg", message_id=ident)
+        if not isinstance(raw, dict):
+            return []
+        data = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+        message = data.get("message") if isinstance(data, dict) else None
+        comps: list = []
+        for seg in message or []:
+            if not isinstance(seg, dict):
+                continue
+            if str(seg.get("type") or "") != "image":
+                continue
+            payload = seg.get("data") or {}
+            comps.append(
+                _RawImage(
+                    file=str(payload.get("file") or ""),
+                    url=str(payload.get("url") or ""),
+                    path=str(payload.get("path") or ""),
+                )
+            )
+        return comps
+
+    def _get_bot(self, event: AstrMessageEvent):
+        bot = getattr(event, "bot", None)
+        if bot is not None:
+            return bot
+        try:
+            return getattr(event.message_obj, "bot", None)
+        except Exception:
+            return None
+
+    async def _call_action(self, event: AstrMessageEvent, action: str, **params):
+        bot = self._get_bot(event)
+        if bot is None:
+            return None
+        api = getattr(bot, "api", None)
+        for holder in (api, bot):
+            call = getattr(holder, "call_action", None)
+            if not callable(call):
+                continue
+            try:
+                raw = call(action, **params)
+                if asyncio.iscoroutine(raw):
+                    raw = await raw
+                return raw
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("[表情包] %s 调用失败：%s", action, exc)
+                return None
+        return None
+
+    # ---------- 自动收图 ----------
+
+    @filter.custom_filter(ImageMessageFilter)
+    async def auto_collect(self, event: AstrMessageEvent) -> None:
+        if not bool(self._cfg("enabled", True)):
+            return
+        if not bool(self._cfg("auto_collect", True)):
+            return
+        umo = self._umo(event)
+        if umo in self._collecting:
+            return
+
+        comps = collect.iter_images(event)
+        if not comps:
+            # 收到图消息却没有图片段：可能是 QQ 商城表情走的别的类型，开 debug_log 看结构
+            if bool(self._cfg("debug_log", False)):
+                raw = getattr(getattr(event, "message_obj", None), "message", []) or []
+                logger.info(
+                    "[表情] 无图片段，组件：%s",
+                    [
+                        (
+                            getattr(c, "type", type(c).__name__),
+                            str(getattr(c, "file", ""))[:50],
+                            str(getattr(c, "url", ""))[:70],
+                        )
+                        for c in raw
+                    ],
+                )
+            return
+
+        # 只认第一张，别一次吞一堆
+        comp = comps[0]
+        logger.info(
+            "[表情] 收到图片 type=%s file=%s",
+            getattr(comp, "type", "?"),
+            str(getattr(comp, "file", ""))[:80],
+        )
+        try:
+            path = await collect.resolve_image(
+                comp,
+                self.temp_dir,
+                max_mb=self._image_mb(),
+                log=lambda msg: logger.info("[表情包] %s", msg),
+            )
+            normal = collect.normalize_file(path, self.temp_dir)
+        except collect.ImageError as exc:
+            logger.info("[表情包] 收图跳过：%s", exc)
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[表情包] 收图出错：%s", exc)
+            return
+
+        digest = collect.file_sha1(normal)
+        known = self.store.find_by_hash(digest)
+        if known is None and self.rng.random() > self._collect_probability():
+            # 没见过又一闪而过，就当没看见
+            return
+
+        self._collecting.add(umo)
+        try:
+            raw_text = str(getattr(event, "message_str", "") or "")
+            # QQ 商城表情会带 `[打招呼]` 这种名字，比猜情绪准得多
+            tag = emotion.extract_tag(raw_text)
+            emo = emotion.detect(tag or raw_text)
+            meme, created = self.store.add(
+                normal,
+                emotion=emo,
+                tags=[tag] if tag else None,
+                desc=tag,
+                source=umo,
+            )
+        finally:
+            self._collecting.discard(umo)
+
+        if meme is not None and created:
+            logger.info(
+                "[表情包] 收下 %s（%s%s）",
+                meme.id,
+                emotion.label(meme.emotion),
+                f"·{tag}" if tag else "",
+            )
+
+    # ---------- 自动发表情 ----------
+
+    @filter.on_decorating_result()
+    async def auto_meme(self, event: AstrMessageEvent) -> None:
+        if not bool(self._cfg("enabled", True)):
+            return
+        if not bool(self._cfg("auto_send", True)):
+            return
+
+        result = None
+        try:
+            result = event.get_result()
+        except Exception:
+            result = None
+        if result is None:
+            return
+        for method in ("is_llm_result", "is_model_result"):
+            guard = getattr(result, method, None)
+            if callable(guard):
+                try:
+                    if not guard():
+                        return
+                except Exception:
+                    continue
+
+        chain = list(getattr(result, "chain", None) or [])
+        if not chain:
+            return
+        if any(_comp_type(comp) == "image" for comp in chain):
+            return
+
+        text = "".join(
+            str(getattr(comp, "text", "") or "") for comp in chain if _comp_type(comp) == "plain"
+        ).strip()
+        if not text:
+            return
+
+        umo = self._umo(event)
+        wait = self._cooldown_sec()
+        last = self._cooldown.get(umo, 0.0)
+        if wait and time.time() - last < wait:
+            return
+        if not self._is_allowed(event):
+            return
+
+        emo = emotion.detect(text)
+        chance = self._probability()
+        if emo:
+            # 认得出情绪就给点面子，概率翻倍
+            chance = min(1.0, chance * 2)
+        if self.rng.random() > chance:
+            return
+
+        meme = self.store.pick(emotion=emo, rng=self.rng)
+        if meme is None:
+            return
+        path = self.store.path_of(meme)
+        if not path.is_file():
+            self.store.remove(meme.id)
+            return
+        try:
+            chain.append(_image_comp(path))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[表情包] 附加图片失败：%s", exc)
+            return
+
+        result.chain = chain
+        self._cooldown[umo] = time.time()
+        self.store.mark_used(meme.id)
+        logger.info("[表情包] 甩了一张 %s（%s）", meme.id, emotion.label(meme.emotion))
+
+    # ---------- 命令 ----------
+
+    @filter.command("发表情", alias={"memesend", "来张表情"})
+    async def cmd_send(self, event: AstrMessageEvent):
+        async for line in self._impl_send(event):
+            yield line
+
+    @filter.command("存表情", alias={"memestore", "收藏表情"})
+    async def cmd_store(self, event: AstrMessageEvent):
+        async for line in self._impl_store(event):
+            yield line
+
+    @filter.command("表情包", alias={"memelist"})
+    async def cmd_list(self, event: AstrMessageEvent):
+        async for line in self._impl_list(event):
+            yield line
+
+    @filter.command("删表情", alias={"memerm"})
+    async def cmd_remove(self, event: AstrMessageEvent):
+        async for line in self._impl_remove(event):
+            yield line
+
+    @filter.command("表情帮助", alias={"memehelp"})
+    async def cmd_help(self, event: AstrMessageEvent):
+        async for line in self._impl_help(event):
+            yield line
+
+    @filter.command("表情配置", alias={"memeinfo"})
+    async def cmd_status(self, event: AstrMessageEvent):
+        async for line in self._impl_status(event):
+            yield line
+
+    @filter.command("导入表情", alias={"memeimport", "收表情"})
+    async def cmd_import(self, event: AstrMessageEvent):
+        async for line in self._impl_import(event):
+            yield line
+
+    # ---------- 实现 ----------
+
+    async def _impl_send(self, event: AstrMessageEvent):
+        if not bool(self._cfg("enabled", True)):
+            yield event.plain_result("表情包功能关掉了")
+            return
+        if not self._is_allowed(event):
+            yield event.plain_result("这个只有主人能让我发")
+            return
+
+        raw = self._args(event, "发表情")
+        emo = ""
+        keyword = ""
+        if raw:
+            emo = emotion.normalize(raw)
+            if not emo:
+                keyword = raw
+
+        if self.store.count() == 0:
+            yield event.plain_result("仓库还是空的，先在群里攒两张吧")
+            return
+
+        meme = self.store.pick(emotion=emo, keyword=keyword, rng=self.rng)
+        if meme is None:
+            yield event.plain_result("这一类的表情还没攒到")
+            return
+        path = self.store.path_of(meme)
+        if not path.is_file():
+            self.store.remove(meme.id)
+            yield event.plain_result("那张图找不到了，已经清掉")
+            return
+
+        self.store.mark_used(meme.id)
+        try:
+            chain = _message_chain([_image_comp(path)])
+        except Exception as exc:  # noqa: BLE001
+            yield event.plain_result(f"发不出去：{exc}")
+            return
+        yield event.chain_result(chain)
+
+    async def _impl_store(self, event: AstrMessageEvent):
+        if not bool(self._cfg("enabled", True)):
+            yield event.plain_result("表情包功能关掉了")
+            return
+        if not self._is_allowed(event):
+            yield event.plain_result("这个只有主人能收")
+            return
+
+        raw = self._args(event, "存表情")
+        emo = emotion.normalize(raw) if raw else ""
+        comps = collect.iter_images(event)
+        if not comps:
+            comps = await self._reply_images_async(event)
+        if not comps:
+            yield event.plain_result("得带张图，或者回复一张图再发这条")
+            return
+
+        meme, created, err = await self._save_from_event(
+            event, comps, emotion_key=emo, source=self._umo(event)
+        )
+        if meme is None:
+            yield event.plain_result(err or "没存下来")
+            return
+        if created:
+            label = emotion.label(meme.emotion) if meme.emotion else "未分类"
+            yield event.plain_result(f"收下了，记成「{label}」（{meme.id}）")
+        else:
+            yield event.plain_result(f"这张已经有了（{meme.id}），不用重复存")
+
+    async def _impl_list(self, event: AstrMessageEvent):
+        if not self._is_allowed(event):
+            yield event.plain_result("这个只有主人能看")
+            return
+        rows = self.store.all()
+        if not rows:
+            yield event.plain_result("仓库还是空的")
+            return
+
+        raw = self._args(event, "表情包")
+        try:
+            page = max(1, int(raw)) if raw.strip().isdigit() else 1
+        except ValueError:
+            page = 1
+        limit = int(self._cfg("list_limit", MAX_LIST)) or MAX_LIST
+        total = len(rows)
+        pages = max(1, (total + limit - 1) // limit)
+        page = min(page, pages)
+        chunk = rows[(page - 1) * limit : page * limit]
+
+        lines = [f"表情包 {total} 张（第 {page}/{pages} 页）"]
+        for meme in chunk:
+            tag = emotion.label(meme.emotion) if meme.emotion else "未分类"
+            desc = f" {meme.desc}" if meme.desc else ""
+            lines.append(f"· {meme.id} [{tag}]{desc}（用过 {meme.used} 次）")
+        if pages > 1:
+            lines.append(f"翻页：/表情包 {page % pages + 1}")
+        yield event.plain_result("\n".join(lines))
+
+    async def _impl_remove(self, event: AstrMessageEvent):
+        if not self._is_allowed(event):
+            yield event.plain_result("这个只有主人能做")
+            return
+        raw = self._args(event, "删表情").strip()
+        if not raw:
+            yield event.plain_result("用法：/删表情 <编号>，编号看 /表情包")
+            return
+        if self.store.remove(raw):
+            yield event.plain_result(f"删掉了 {raw}")
+        else:
+            yield event.plain_result(f"没有编号是 {raw} 的表情")
+
+    async def _impl_import(self, event: AstrMessageEvent):
+        if not self._is_allowed(event):
+            yield event.plain_result("这个只有主人能导")
+            return
+        if not bool(self._cfg("enabled", True)):
+            yield event.plain_result("表情包功能关掉了")
+            return
+
+        raw = self._args(event, "导入表情").strip()
+        if raw:
+            targets = [Path(raw)]
+        else:
+            targets = self._import_dirs()
+        if not targets:
+            yield event.plain_result(
+                "没找到本地的表情目录。可以直接把路径给我，比如\n"
+                "/导入表情 /shared/qq-emoji\n"
+                "也可以指定一个表情包 zip"
+            )
+            return
+
+        existed = [p for p in targets if p.exists()]
+        if not existed:
+            yield event.plain_result(f"这些路径都不存在：{'、'.join(str(p) for p in targets[:3])}")
+            return
+
+        yield event.plain_result(
+            f"去翻 {len(existed)} 个位置，可能要一会儿，翻完告诉你"
+        )
+
+        max_count = max(1, min(2000, int(self._cfg("import_max", 300))))
+        try:
+            result = await asyncio.to_thread(
+                importer.import_many,
+                self.store,
+                existed,
+                max_count=max_count,
+                source="local",
+            )
+        except Exception as exc:
+            logger.warning("[表情包] 导入失败: %s", exc)
+            yield event.plain_result(f"翻的时候出错了：{exc}")
+            return
+
+        lines = [f"翻完了：{result.describe()}"]
+        shown = "、".join(result.dirs[:3])
+        if shown:
+            lines.append(f"看的位置：{shown}{' 等' if len(result.dirs) > 3 else ''}")
+        lines.append(f"仓库现在 {self.store.count()} 张")
+        if result.added == 0 and result.duplicate > 0:
+            lines.append("（都已经有了，不用重复导）")
+        yield event.plain_result("\n".join(lines))
+
+    async def _impl_help(self, event: AstrMessageEvent):
+        on = "开着" if bool(self._cfg("auto_send", True)) else "关着"
+        auto_collect = "开着" if bool(self._cfg("auto_collect", True)) else "关着"
+        text = (
+            "【表情包】\n"
+            f"自动收图{auto_collect}，自动发表情{on}。\n\n"
+            "· 群里发的图会被挑着收进仓库\n"
+            "· /存表情 [情绪] 把这张图收下来，比如 /存表情 笑\n"
+            "· /发表情 [情绪或关键词] 让它发一张\n"
+            "· /表情包 [页码] 看看攒了多少\n"
+            "· /删表情 <编号> 删掉不想要的\n"
+            "· /导入表情 [目录] 把 Q 上已有的表情搬进来\n\n"
+            "情绪可以写：开心、笑、难过、生气、害羞、疑惑、可爱、打招呼、感谢、睡觉、震惊、好的"
+        )
+        yield event.plain_result(text)
+
+    async def _impl_status(self, event: AstrMessageEvent):
+        if not self._is_allowed(event):
+            yield event.plain_result("这个只有主人能看")
+            return
+        rows = self.store.emotions()
+        detail = "、".join(f"{emotion.label(k)} {v}" for k, v in sorted(rows.items(), key=lambda kv: -kv[1]))
+        size = self.store.total_size()
+        lines = [
+            "【表情包状态】",
+            f"仓库：{self.store.count()} 张，{size // 1024} KB",
+            f"情绪分布：{detail or '还没有'}",
+            f"自动收图：{'开' if bool(self._cfg('auto_collect', True)) else '关'}"
+            f"（概率 {self._collect_probability():.0%}）",
+            f"自动发表情：{'开' if bool(self._cfg('auto_send', True)) else '关'}"
+            f"（概率 {self._probability():.0%}，冷却 {int(self._cooldown_sec())} 秒）",
+            f"本地表情目录：{'、'.join(str(p) for p in self._import_dirs()[:2]) or '没找到'}",
+        ]
+        yield event.plain_result("\n".join(lines))
+
+    async def terminate(self):
+        try:
+            self.store.save()
+        except Exception:
+            pass
