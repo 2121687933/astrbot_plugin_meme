@@ -1,0 +1,15 @@
+# 缓存与运行产物
+__pycache__/
+*.py[cod]
+*.log
+
+# 插件数据（表情包仓库、索引、临时文件）
+/data/
+/temp/
+
+# 虚拟环境与编辑器
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store
