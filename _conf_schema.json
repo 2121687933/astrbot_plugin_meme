@@ -1,0 +1,77 @@
+{
+  "enabled": {
+    "type": "bool",
+    "description": "启用表情包插件",
+    "default": true
+  },
+  "auto_collect": {
+    "type": "bool",
+    "description": "自动收图：群里私聊里看到表情就攒下来（同一张图重复出现会直接记一次使用）",
+    "default": true
+  },
+  "collect_probability": {
+    "type": "float",
+    "description": "第一次见到某张表情时收下的概率，0~1。设小一点更像『只收它感兴趣的』，设 1 就全都收",
+    "default": 0.15
+  },
+  "auto_send": {
+    "type": "bool",
+    "description": "自动发表情：回复时看情况往消息后面贴一张合适的表情",
+    "default": true
+  },
+  "auto_probability": {
+    "type": "float",
+    "description": "自动发表情的基础概率，0~1。命中情绪关键词时这个概率会翻倍，上限 1",
+    "default": 0.12
+  },
+  "cooldown_sec": {
+    "type": "int",
+    "description": "同一个会话里自动发表情的最小间隔（秒），防止刷屏",
+    "default": 180
+  },
+  "admin_only": {
+    "type": "bool",
+    "description": "只有管理员能用命令。默认关，这样大家都能发表情；自动收图不受影响",
+    "default": false
+  },
+  "allowed_users": {
+    "type": "list",
+    "description": "允许使用命令的 QQ 号白名单，留空表示不限制",
+    "default": []
+  },
+  "allowed_groups": {
+    "type": "list",
+    "description": "允许使用命令的群号白名单，留空表示不限制",
+    "default": []
+  },
+  "image_max_mb": {
+    "type": "float",
+    "description": "单张表情最大体积（MB），超过的丢掉",
+    "default": 8.0
+  },
+  "keep_memes": {
+    "type": "int",
+    "description": "最多存多少张表情，超了先淘汰最久没用过的",
+    "default": 500
+  },
+  "list_limit": {
+    "type": "int",
+    "description": "/表情包 一页显示几条",
+    "default": 20
+  },
+  "import_dirs": {
+    "type": "list",
+    "description": "批量导入时扫哪些目录。留空就自动找 QQ 的表情缓存位置（Linux 一般是 ~/.config/QQ/nt_qq_*/nt_data/Emoji）",
+    "default": []
+  },
+  "import_max": {
+    "type": "int",
+    "description": "一次最多导入多少张，防止一上来塞几千张",
+    "default": 300
+  },
+  "debug_log": {
+    "type": "bool",
+    "description": "调试：把收到的消息组件结构打进日志，用于排查 QQ 表情为什么没收进来",
+    "default": false
+  }
+}
