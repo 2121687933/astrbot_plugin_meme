@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 import time
 from pathlib import Path
 
@@ -70,7 +71,7 @@ class ImageMessageFilter(filter.CustomFilter):
     PLUGIN_NAME,
     "大肥鱼",
     "会攒表情包，也会看场合甩一张",
-    "1.3.2",
+    "1.3.3",
 )
 class MemePlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -256,6 +257,7 @@ class MemePlugin(Star):
         emotion_key: str = "",
         desc: str = "",
         source: str = "",
+        tags: list[str] | None = None,
     ) -> tuple[object | None, bool, str]:
         """把消息里的第一张图收进库，返回 (表情, 是否新建, 提示语)。"""
 
@@ -273,6 +275,7 @@ class MemePlugin(Star):
                     emotion=emotion_key,
                     desc=desc,
                     source=source,
+                    tags=list(tags) if tags else None,
                 )
                 if meme is None:
                     continue
@@ -670,6 +673,40 @@ class MemePlugin(Star):
         rows.append("想发表情时请调用 meme_send 工具。")
         return "\n".join(rows)
 
+    @filter.llm_tool(name="meme_save")
+    async def meme_save_tool(self, event: AstrMessageEvent, emotion_name: str = "", tags: str = "") -> str:
+        """把当前消息或用户引用消息里的图片收进表情包仓库（手动存表情用）。
+
+        Args:
+            emotion_name(string): 可选情绪，比如 笑、开心、生气、难过、害羞、疑惑、可爱、打招呼、感谢、睡觉、震惊、好的
+            tags(string): 可选标签，多个用逗号或顿号分开
+        """
+        if not bool(self._cfg("enabled", True)):
+            return "表情包功能关掉了"
+        if not self._is_allowed(event):
+            return "这个只有主人能存"
+        comps = collect.iter_images(event)
+        if not comps:
+            comps = await self._reply_images_async(event)
+        if not comps:
+            return "这条消息里没有图片，存不了"
+        emo = emotion.normalize(emotion_name) if emotion_name else ""
+        tag_text = (tags or emotion_name or "").strip()
+        tag_list = [t.strip() for t in re.split(r"[,，、\s]+", tag_text) if t.strip()]
+        meme, created, error = await self._save_from_event(
+            event,
+            comps,
+            emotion_key=emo,
+            desc=emotion_name.strip(),
+            source="tool",
+            tags=tag_list,
+        )
+        if meme is None:
+            return error or "没存下来"
+        if created:
+            return f"存下了（{meme.id[:8]}），仓库现在 {self.store.count()} 张。"
+        return f"这张已经在仓库里了（{meme.id[:8]}），没重复存。"
+
     @filter.on_llm_request(priority=100)
     async def on_llm_request(self, event: AstrMessageEvent, req):
         if not bool(self._cfg("enabled", True)):
@@ -683,7 +720,8 @@ class MemePlugin(Star):
         block = (
             f"<meme_context>这里有一个可用的表情包仓库，共 {count} 张表情。"
             "用户想发表情包时，请调用 meme_send 工具（群聊和私聊都支持）；"
-            "想先看看有哪些可选时调用 meme_list 工具。"
+            "想先看看有哪些可选时调用 meme_list 工具；"
+            "用户让你保存/收下图片或表情时调用 meme_save 工具。"
             "不要用 list_stickers 或 send_sticker 判断表情库是否为空，"
             "那是另一个独立的表情库，可能和这里不同。</meme_context>"
         )
