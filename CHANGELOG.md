@@ -1,5 +1,10 @@
 # 更新日志
 
+## v1.3.3
+
+- 新增 LLM 工具 `meme_save`：用户发图或引用图片说「收下 / 存表情」时，机器人能把当前消息里的图片收进仓库（可带情绪和标签）
+- LLM 提示中补充：保存表情请调用 `meme_save`
+
 ## v1.3.2
 
 - 修复 `/发表情` 在 AstrBot 4.30.5 上报 `TypeError: object of type 'MessageChain' has no len()`：改为直接走 `event.chain_result([Image(...)])` 列表消息链
