@@ -74,10 +74,11 @@ QQ 自己会把用过的表情缓存到本地。机器人可以直接把那份�
 
 ## 让机器人自己发表情（LLM 工具）
 
-机器人会拿到两个工具，正常聊天里说「发个表情」也能用：
+机器人会拿到三个工具，正常聊天里说「发个表情」也能用：
 
 - `meme_send(emotion_name, keyword)`：从本仓库挑一张发出来，群聊、私聊都可以
 - `meme_list(limit, emotion_name, keyword)`：查看仓库里的表情，可按情绪或关键词找
+- `meme_save(emotion_name, tags)`：把用户当前发的图或引用的图存进仓库
 
 请求 LLM 前，插件会补一句提示，告诉机器人表情存在这个仓库里，别被别的插件的 `list_stickers` / `send_sticker`（独立表情库，可能是空的）误导。
 
