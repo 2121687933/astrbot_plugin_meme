@@ -11,6 +11,8 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
 INDEX_NAME = "index.json"
+SEEN_NAME = "seen.json"
+SEEN_LIMIT = 3000
 
 
 def now() -> float:
@@ -66,11 +68,14 @@ class MemeStore:
         self.base = Path(base_dir)
         self.files = self.base / "memes"
         self.index_path = self.base / INDEX_NAME
+        self.seen_path = self.base / SEEN_NAME
         self.keep = max(1, int(keep))
         self._items: list[Meme] = []
         self._loaded = False
         self._defer = False
         self._dirty = False
+        self._seen: dict[str, dict] = {}
+        self._seen_loaded = False
 
     # ---------- 基础 ----------
 
@@ -108,6 +113,72 @@ class MemeStore:
         tmp = self.index_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, self.index_path)
+
+    # ---------- 见过但还没收的图：用来判断「是不是重复出现」 ----------
+
+    def _load_seen(self) -> dict[str, dict]:
+        if self._seen_loaded:
+            return self._seen
+        self.ensure()
+        raw: dict = {}
+        if self.seen_path.is_file():
+            try:
+                raw = json.loads(self.seen_path.read_text(encoding="utf-8"))
+            except Exception:
+                raw = {}
+        if isinstance(raw, dict):
+            rows = raw.get("seen") if isinstance(raw.get("seen"), dict) else raw
+            for key, value in (rows or {}).items():
+                if not isinstance(key, str) or not key:
+                    continue
+                if isinstance(value, dict):
+                    count = int(value.get("count") or 0)
+                    last = float(value.get("last") or 0.0)
+                else:
+                    count = int(value or 0)
+                    last = 0.0
+                if count > 0:
+                    self._seen[key] = {"count": count, "last": last}
+        self._seen_loaded = True
+        return self._seen
+
+    def _save_seen(self) -> None:
+        self.ensure()
+        if len(self._seen) > SEEN_LIMIT:
+            ordered = sorted(self._seen.items(), key=lambda kv: float(kv[1].get("last") or 0.0), reverse=True)
+            self._seen = dict(ordered[:SEEN_LIMIT])
+        payload = {"version": 1, "updated": now(), "seen": self._seen}
+        tmp = self.seen_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, self.seen_path)
+
+    def seen_count(self, digest: str) -> int:
+        key = (digest or "").strip().lower()
+        if not key:
+            return 0
+        row = self._load_seen().get(key)
+        return int(row.get("count") or 0) if isinstance(row, dict) else 0
+
+    def bump_seen(self, digest: str, when: float | None = None) -> int:
+        """记一次「见到了但还没收」，返回累计次数。"""
+
+        key = (digest or "").strip().lower()
+        if not key:
+            return 0
+        self._load_seen()
+        row = self._seen.get(key)
+        count = int(row.get("count") or 0) + 1 if isinstance(row, dict) else 1
+        self._seen[key] = {"count": count, "last": float(when if when is not None else now())}
+        self._save_seen()
+        return count
+
+    def clear_seen(self, digest: str) -> None:
+        key = (digest or "").strip().lower()
+        if not key:
+            return
+        self._load_seen()
+        if self._seen.pop(key, None) is not None:
+            self._save_seen()
 
     # ---------- 查询 ----------
 
@@ -330,11 +401,18 @@ class MemeStore:
         keyword: str = "",
         rng: random.Random | None = None,
         avoid: str = "",
+        avoid_many: set[str] | None = None,
     ) -> Meme | None:
         """按情绪/关键词挑一张；挑不到就退到全库随机。"""
 
         rng = rng or random.Random()
-        memes = [m for m in self.load() if m.id != avoid]
+        banned = {avoid} if avoid else set()
+        if avoid_many:
+            banned.update(str(item) for item in avoid_many if item)
+        all_memes = list(self.load())
+        memes = [m for m in all_memes if m.id not in banned]
+        if not memes:
+            memes = all_memes
         if not memes:
             return None
 
@@ -361,9 +439,15 @@ class MemeStore:
             if matched:
                 memes = matched
 
-        # 用得少的优先一点，别老是同一张
+        # 用得少、很久没用的优先，常出现的梗图（hits 高）也更受偏爱，别老是同一张
+        moment = now()
         weighted: list[Meme] = []
         for meme in memes:
-            weight = max(1, 4 - min(meme.used, 3))
-            weighted.extend([meme] * weight)
+            weight = max(1, 5 - min(meme.used, 4))
+            if meme.hits > 1:
+                weight += min(meme.hits - 1, 4) * 0.5
+            if meme.last_used and moment - meme.last_used < 6 * 3600:
+                weight *= 0.35
+            copies = max(1, int(round(weight)))
+            weighted.extend([meme] * copies)
         return rng.choice(weighted) if weighted else None
