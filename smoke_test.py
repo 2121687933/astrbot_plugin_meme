@@ -468,6 +468,15 @@ async def main_async(tmp_root: Path) -> None:
     listing = await plugin.meme_list_tool(AstrMessageEvent(message_str="看看表情"), limit=5)
     check("meme_list 工具能列库", "张" in listing and "meme_send" in listing, listing[:50])
 
+    before_save = plugin.store.count()
+    png_save = fake_png(9)
+    ev_save = AstrMessageEvent(
+        message_str="存一下这个表情",
+        components=[Image(file="base64://" + base64.b64encode(png_save).decode())],
+    )
+    saved = await plugin.meme_save_tool(ev_save, emotion_name="笑", tags="测试、保存")
+    check("meme_save 工具能存图", plugin.store.count() == before_save + 1 and "存下" in saved, saved)
+
     class _Req:
         def __init__(self):
             self.system_prompt = ""
