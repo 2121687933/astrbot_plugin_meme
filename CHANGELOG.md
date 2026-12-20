@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.3.2
+
+- 修复 `/发表情` 在 AstrBot 4.30.5 上报 `TypeError: object of type 'MessageChain' has no len()`：改为直接走 `event.chain_result([Image(...)])` 列表消息链
+- 新增 LLM 工具：`meme_send`（群聊、私聊都能发一张表情）和 `meme_list`（按情绪/关键词查看仓库）
+- LLM 请求中自动提示：需要发表情时使用本插件的 `meme_send` / `meme_list`，不要用另一个独立空表情库的 `list_stickers` / `send_sticker` 判断本仓库是否为空
+- 冒烟测试补充：工具发送、仓库列表、提示注入，以及 `chain_result` 必须传 list 的回归保护
+
 ## v1.3.1
 
 - 修复：插件更新重启后索引可能被清空、旧表情全「消失」的问题
