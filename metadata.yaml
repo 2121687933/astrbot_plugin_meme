@@ -12,7 +12,7 @@ desc: |-
   中英文命令都能用，比如 /发表情 和 /memesend 等价。
 
   情绪靠关键词识别，不额外调用模型，所以又快又省钱。
-version: 1.2.0
+version: 1.3.0
 author: 大肥鱼
 repo: https://github.com/2121687933/astrbot_plugin_meme
 astrbot_version: ">=4.16,<5"
