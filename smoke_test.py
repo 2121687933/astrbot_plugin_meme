@@ -141,7 +141,9 @@ def build_stubs(tmp_root: Path):
             return Result([Plain(text)])
 
         def chain_result(self, chain):
-            return Result(chain.chain if hasattr(chain, "chain") else chain)
+            if not isinstance(chain, list):
+                raise TypeError(f"chain_result expects list, got {type(chain).__name__}")
+            return Result(chain)
 
         def get_result(self):
             return self.result
@@ -173,6 +175,18 @@ def build_stubs(tmp_root: Path):
             return deco
 
         def on_decorating_result(self):
+            def deco(func):
+                return func
+
+            return deco
+
+        def llm_tool(self, *args, **kwargs):
+            def deco(func):
+                return func
+
+            return deco
+
+        def on_llm_request(self, *args, **kwargs):
             def deco(func):
                 return func
 
@@ -444,6 +458,24 @@ async def main_async(tmp_root: Path) -> None:
     limited.store = plugin.store
     lines = await collect_lines(limited.cmd_send(AstrMessageEvent(message_str="/发表情", admin=False)))
     check("管理员模式下拦住普通人", "只有主人" in chain_text(lines[0]), chain_text(lines[0]))
+
+    # ---------- LLM 工具 ----------
+    lines = await collect_lines(
+        plugin.meme_send_tool(AstrMessageEvent(message_str="发个表情"), emotion_name="")
+    )
+    check("meme_send 工具能发图", any(getattr(c, "type", "") == "image" for c in lines[0].chain))
+
+    listing = await plugin.meme_list_tool(AstrMessageEvent(message_str="看看表情"), limit=5)
+    check("meme_list 工具能列库", "张" in listing and "meme_send" in listing, listing[:50])
+
+    class _Req:
+        def __init__(self):
+            self.system_prompt = ""
+            self.extra_user_content_parts = None
+
+    req = _Req()
+    await plugin.on_llm_request(AstrMessageEvent(message_str="hi"), req)
+    check("LLM 提示引导用 meme_send", "meme_send" in req.system_prompt)
 
     # ---------- 卸载 ----------
     await plugin.terminate()
