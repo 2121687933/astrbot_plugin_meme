@@ -394,6 +394,11 @@ async def main_async(tmp_root: Path) -> None:
     check("/存表情 没图会提示", "带张图" in chain_text(lines[0]), chain_text(lines[0]))
 
     victim = plugin.store.all()[0].id
+    lines = await collect_lines(plugin.cmd_retag(AstrMessageEvent(message_str=f"/改表情 {victim} 笑")))
+    check("/改表情 改情绪", plugin.store.get(victim).emotion == "laugh", chain_text(lines[0])[:40])
+    lines = await collect_lines(plugin.cmd_retag(AstrMessageEvent(message_str=f"/改表情 {victim} 测试标签")))
+    check("/改表情 改标签", "测试标签" in plugin.store.get(victim).tags, chain_text(lines[0])[:40])
+
     lines = await collect_lines(plugin.cmd_remove(AstrMessageEvent(message_str=f"/删表情 {victim}")))
     check("/删表情 删掉了", "删掉了" in chain_text(lines[0]), chain_text(lines[0]))
     check("删完剩一张", plugin.store.count() == 1)
