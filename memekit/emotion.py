@@ -23,20 +23,20 @@ EMOTIONS: dict[str, str] = {
 # 每个情绪对应的关键词，命中一次加一分
 KEYWORDS: dict[str, tuple[str, ...]] = {
     "laugh": (
-        "哈哈", "哈哈哈", "笑死", "好笑", "逗", "乐死", "绷不住", "绷不住", "草", "233",
+        "哈哈", "哈哈哈", "笑死", "好笑", "逗", "乐死", "绷不住", "蚌埠住了", "笑不活", "草", "233",
         "lol", "hhh", "😄", "😂", "🤣",
     ),
     "sad": (
         "哭", "难过", "伤心", "难受", "呜呜", "可怜", "委屈", "emo", "泪", "遗憾", "舍不得",
-        "求求", "求饶", "拜托", "呜呜呜", "泪奔", "破防",
+        "求求", "求饶", "拜托", "呜呜呜", "泪奔", "破防", "心碎", "心累",
         "😭", "🥲", "😢",
     ),
     "angry": (
-        "气死", "生气", "讨厌", "烦", "滚", "闭嘴", "过分", "可恶", "火大", "恼",
+        "气死", "生气", "讨厌", "烦", "滚", "闭嘴", "过分", "可恶", "火大", "恼", "气炸", "烦死",
         "😡", "😤", "🤬",
     ),
     "shy": (
-        "害羞", "脸红", "脸红", "不好意思", "讨厌啦", "羞", "不好意思", "别这样",
+        "害羞", "脸红", "不好意思", "讨厌啦", "羞", "别这样",
         "😳", "😊", "🥰",
     ),
     "confused": (
@@ -163,6 +163,39 @@ def normalize(raw: str) -> str:
     return ""
 
 
+_NEGATIONS = ("不", "没", "别", "未", "莫", "非", "勿", "无")
+_ASCII_WORD = re.compile(r"^[a-zA-Z0-9]+$")
+
+
+def _ascii_boundary(word: str, text: str) -> bool:
+    return bool(re.search(rf"(?<![a-zA-Z0-9]){re.escape(word)}(?![a-zA-Z0-9])", text))
+
+
+def _hit(word: str, content: str, lowered: str) -> bool:
+    """判断关键词是否出现，并跳过被否定的词（如「不开心」「不好笑」）。"""
+
+    needle = word.lower()
+    if _ASCII_WORD.match(needle):
+        found = _ascii_boundary(needle, lowered)
+    else:
+        found = needle in lowered
+    if not found:
+        return False
+    hay = lowered
+    if hay.strip() == needle:
+        # 整条消息就是这个词，不被当成否定
+        return True
+    start = 0
+    while True:
+        idx = hay.find(needle, start)
+        if idx < 0:
+            return False
+        prefix = hay[max(0, idx - 3) : idx].rstrip()
+        if not prefix or not any(ch in prefix for ch in _NEGATIONS):
+            return True
+        start = idx + 1
+
+
 def detect(text: str) -> str:
     """从一句话里猜情绪，猜不出来返回空串。"""
 
@@ -174,12 +207,17 @@ def detect(text: str) -> str:
     if exact:
         return exact
     lowered = content.lower()
+    exact_token = content.lower() in {w for words in KEYWORDS.values() for w in words}
     scores: dict[str, int] = {}
     for key, words in KEYWORDS.items():
         score = 0
         for word in words:
-            if word and word in lowered:
-                score += len(word) + 1
+            if not word or not _hit(word, content, lowered):
+                continue
+            # 问号单独出现就是疑惑，给足分量；其余长词更有说服力
+            score += 2 if word in ("?", "？") else len(word)
+            if exact_token:
+                score += 1
         if score:
             scores[key] = score
     if not scores:
