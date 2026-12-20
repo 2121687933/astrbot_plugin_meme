@@ -111,7 +111,7 @@ class ImageMessageFilter(filter.CustomFilter):
     PLUGIN_NAME,
     "大肥鱼",
     "会攒表情包，也会看场合甩一张",
-    "1.0.0",
+    "1.2.0",
 )
 class MemePlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -123,6 +123,7 @@ class MemePlugin(Star):
         self.store = MemeStore(self.data_dir, keep=int(self._cfg("keep_memes", DEFAULT_KEEP)))
         self.rng = random.Random()
         self._cooldown: dict[str, float] = {}
+        self._recent: dict[str, list[str]] = {}
         self._collecting: set[str] = set()
         self._last_cleanup = 0.0
 
@@ -162,6 +163,20 @@ class MemePlugin(Star):
         except (TypeError, ValueError):
             value = 8.0
         return max(0.2, min(value, 64.0))
+
+    def _interest_threshold(self) -> int:
+        try:
+            value = int(self._cfg("interest_threshold", 2))
+        except (TypeError, ValueError):
+            value = 2
+        return max(0, min(value, 20))
+
+    def _recent_avoid(self) -> int:
+        try:
+            value = int(self._cfg("recent_avoid", 3))
+        except (TypeError, ValueError):
+            value = 3
+        return max(0, min(value, 10))
 
     # ---------- 权限 ----------
 
@@ -233,9 +248,25 @@ class MemePlugin(Star):
             "发表情": {"memesend", "来张表情"},
             "表情包": {"memelist"},
             "删表情": {"memerm"},
+            "改表情": {"memetag"},
             "表情帮助": {"memehelp"},
             "表情配置": {"memeinfo"},
+            "导入表情": {"memeimport", "收表情"},
         }.get(command, set())
+
+    def _remember_meme(self, umo: str, meme_id: str) -> None:
+        keep = self._recent_avoid()
+        if keep <= 0:
+            self._recent.pop(umo, None)
+            return
+        row = [item for item in self._recent.get(umo, []) if item != meme_id]
+        row.append(meme_id)
+        self._recent[umo] = row[-keep:]
+
+    def _avoid_ids(self, umo: str) -> set[str]:
+        if self._recent_avoid() <= 0:
+            return set()
+        return set(self._recent.get(umo, []))
 
     async def _send(self, event: AstrMessageEvent, umo: str, chain) -> None:
         try:
@@ -415,9 +446,13 @@ class MemePlugin(Star):
 
         digest = collect.file_sha1(normal)
         known = self.store.find_by_hash(digest)
-        if known is None and self.rng.random() > self._collect_probability():
-            # 没见过又一闪而过，就当没看见
-            return
+        if known is None:
+            times = self.store.bump_seen(digest)
+            threshold = self._interest_threshold()
+            if threshold > 0 and times < threshold:
+                # 第一次见到：按概率决定要不要留下；重复出现够次数就一定收
+                if self.rng.random() > self._collect_probability():
+                    return
 
         self._collecting.add(umo)
         try:
@@ -432,6 +467,8 @@ class MemePlugin(Star):
                 desc=tag,
                 source=umo,
             )
+            if created:
+                self.store.clear_seen(digest)
         finally:
             self._collecting.discard(umo)
 
@@ -496,7 +533,7 @@ class MemePlugin(Star):
         if self.rng.random() > chance:
             return
 
-        meme = self.store.pick(emotion=emo, rng=self.rng)
+        meme = self.store.pick(emotion=emo, rng=self.rng, avoid_many=self._avoid_ids(umo))
         if meme is None:
             return
         path = self.store.path_of(meme)
@@ -512,6 +549,7 @@ class MemePlugin(Star):
         result.chain = chain
         self._cooldown[umo] = time.time()
         self.store.mark_used(meme.id)
+        self._remember_meme(umo, meme.id)
         logger.info("[表情包] 甩了一张 %s（%s）", meme.id, emotion.label(meme.emotion))
 
     # ---------- 命令 ----------
@@ -534,6 +572,11 @@ class MemePlugin(Star):
     @filter.command("删表情", alias={"memerm"})
     async def cmd_remove(self, event: AstrMessageEvent):
         async for line in self._impl_remove(event):
+            yield line
+
+    @filter.command("改表情", alias={"memetag"})
+    async def cmd_retag(self, event: AstrMessageEvent):
+        async for line in self._impl_retag(event):
             yield line
 
     @filter.command("表情帮助", alias={"memehelp"})
@@ -573,7 +616,12 @@ class MemePlugin(Star):
             yield event.plain_result("仓库还是空的，先在群里攒两张吧")
             return
 
-        meme = self.store.pick(emotion=emo, keyword=keyword, rng=self.rng)
+        meme = self.store.pick(
+            emotion=emo,
+            keyword=keyword,
+            rng=self.rng,
+            avoid_many=self._avoid_ids(self._umo(event)),
+        )
         if meme is None:
             yield event.plain_result("这一类的表情还没攒到")
             return
@@ -584,6 +632,7 @@ class MemePlugin(Star):
             return
 
         self.store.mark_used(meme.id)
+        self._remember_meme(self._umo(event), meme.id)
         try:
             chain = _message_chain([_image_comp(path)])
         except Exception as exc:  # noqa: BLE001
@@ -662,6 +711,31 @@ class MemePlugin(Star):
         else:
             yield event.plain_result(f"没有编号是 {raw} 的表情")
 
+    async def _impl_retag(self, event: AstrMessageEvent):
+        if not self._is_allowed(event):
+            yield event.plain_result("这个只有主人能改")
+            return
+        raw = self._args(event, "改表情").strip()
+        parts = raw.split(None, 1)
+        if len(parts) < 2:
+            yield event.plain_result("用法：/改表情 <编号> <情绪或标签>，例如 /改表情 3f2a1b9c 笑")
+            return
+        meme_id = parts[0].lstrip("#＃").strip()
+        label = parts[1].strip()
+        emo = emotion.normalize(label)
+        if emo:
+            meme = self.store.set_meta(meme_id, emotion=emo)
+            if meme is None:
+                yield event.plain_result(f"没有编号是 {meme_id} 的表情")
+            else:
+                yield event.plain_result(f"{meme_id} 改成了「{emotion.label(emo)}」")
+        else:
+            meme = self.store.set_meta(meme_id, desc=label, tags=[label])
+            if meme is None:
+                yield event.plain_result(f"没有编号是 {meme_id} 的表情")
+            else:
+                yield event.plain_result(f"{meme_id} 的标签改成了「{label}」")
+
     async def _impl_import(self, event: AstrMessageEvent):
         if not self._is_allowed(event):
             yield event.plain_result("这个只有主人能导")
@@ -725,9 +799,11 @@ class MemePlugin(Star):
             "· /存表情 [情绪] 把这张图收下来，比如 /存表情 笑\n"
             "· /发表情 [情绪或关键词] 让它发一张\n"
             "· /表情包 [页码] 看看攒了多少\n"
+            "· /改表情 <编号> <情绪或标签> 给已有的表情改分类或加标签\n"
             "· /删表情 <编号> 删掉不想要的\n"
             "· /导入表情 [目录] 把 Q 上已有的表情搬进来\n\n"
-            "情绪可以写：开心、笑、难过、生气、害羞、疑惑、可爱、打招呼、感谢、睡觉、震惊、好的"
+            "情绪可以写：开心、笑、难过、生气、害羞、疑惑、可爱、打招呼、感谢、睡觉、震惊、好的\n"
+            "同一张图重复出现会被记成「它感兴趣的」，一定会收下；挑图时会避开最近刚发过的。"
         )
         yield event.plain_result(text)
 
