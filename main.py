@@ -25,27 +25,17 @@ TEMP_TTL = 1800
 
 
 def _data_root(name: str) -> Path:
-    candidates = []
+    """只使用 AstrBot 指定的插件数据目录，不在别处留数据。"""
     try:
         from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
-        candidates.append(Path(get_astrbot_data_path()) / "plugin_data" / name)
+        path = Path(get_astrbot_data_path()) / "plugin_data" / name
     except Exception:
-        pass
-    try:
         from astrbot.api.star import StarTools
 
-        candidates.append(Path(StarTools.get_data_dir(name)))
-    except Exception:
-        pass
-    candidates.append(Path(__file__).resolve().parent / "data")
-    for path in candidates:
-        try:
-            path.mkdir(parents=True, exist_ok=True)
-            return path
-        except Exception:
-            continue
-    return Path.cwd() / "data"
+        path = Path(StarTools.get_data_dir(name))
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def _message_chain(components):
