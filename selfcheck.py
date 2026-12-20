@@ -151,6 +151,8 @@ def main() -> int:
     check("点赞算好的", emotion.detect("点赞") == "ok", emotion.detect("点赞"))
     check("无语算疑惑", emotion.detect("无语") == "confused", emotion.detect("无语"))
     check("认不出的名字不乱猜", emotion.detect("饿了") == "", emotion.detect("饿了"))
+    main_source = (Path(__file__).resolve().parent / "main.py").read_text(encoding="utf-8")
+    check("数据目录只走 AstrBot 所在目录", 'Path(__file__).resolve().parent / "data"' not in main_source and "Path.cwd()" not in main_source)
     check("否定词不当正情绪 不开心", emotion.detect("我不开心") == "", emotion.detect("我不开心"))
     check("否定词不当正情绪 不好笑", emotion.detect("这个一点也不好笑") == "", emotion.detect("这个一点也不好笑"))
     check("否定词不当正情绪 不生气", emotion.detect("你别生气") == "", emotion.detect("你别生气"))
