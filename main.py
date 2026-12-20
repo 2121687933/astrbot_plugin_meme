@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
 import random
 import time
 from pathlib import Path
@@ -29,29 +28,6 @@ def _data_root(name: str) -> Path:
     from astrbot.api.star import StarTools
 
     return Path(StarTools.get_data_dir(name))
-
-
-def _message_chain(components):
-    for module_name in (
-        "astrbot.api.event",
-        "astrbot.core.message.message_event_result",
-        "astrbot.core.message.message_chain",
-    ):
-        try:
-            module = importlib.import_module(module_name)
-        except Exception:
-            continue
-        factory = getattr(module, "MessageChain", None)
-        if factory is None:
-            continue
-        try:
-            return factory(chain=list(components))
-        except TypeError:
-            try:
-                return factory(list(components))
-            except Exception:
-                continue
-    raise RuntimeError("构造不了消息链")
 
 
 def _comp_type(component) -> str:
@@ -94,7 +70,7 @@ class ImageMessageFilter(filter.CustomFilter):
     PLUGIN_NAME,
     "大肥鱼",
     "会攒表情包，也会看场合甩一张",
-    "1.3.1",
+    "1.3.2",
 )
 class MemePlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -580,22 +556,7 @@ class MemePlugin(Star):
 
     # ---------- 实现 ----------
 
-    async def _impl_send(self, event: AstrMessageEvent):
-        if not bool(self._cfg("enabled", True)):
-            yield event.plain_result("表情包功能关掉了")
-            return
-        if not self._is_allowed(event):
-            yield event.plain_result("这个只有主人能让我发")
-            return
-
-        raw = self._args(event, "发表情")
-        emo = ""
-        keyword = ""
-        if raw:
-            emo = emotion.normalize(raw)
-            if not emo:
-                keyword = raw
-
+    async def _impl_send_meme(self, event: AstrMessageEvent, emo: str, keyword: str):
         if self.store.count() == 0:
             yield event.plain_result("仓库还是空的，先在群里攒两张吧")
             return
@@ -618,11 +579,123 @@ class MemePlugin(Star):
         self.store.mark_used(meme.id)
         self._remember_meme(self._umo(event), meme.id)
         try:
-            chain = _message_chain([_image_comp(path)])
+            image = _image_comp(path)
         except Exception as exc:  # noqa: BLE001
             yield event.plain_result(f"发不出去：{exc}")
             return
-        yield event.chain_result(chain)
+        yield event.chain_result([image])
+
+    async def _impl_send(self, event: AstrMessageEvent):
+        if not bool(self._cfg("enabled", True)):
+            yield event.plain_result("表情包功能关掉了")
+            return
+        if not self._is_allowed(event):
+            yield event.plain_result("这个只有主人能让我发")
+            return
+
+        raw = self._args(event, "发表情")
+        emo = ""
+        keyword = ""
+        if raw:
+            emo = emotion.normalize(raw)
+            if not emo:
+                keyword = raw
+
+        async for line in self._impl_send_meme(event, emo, keyword):
+            yield line
+
+    @filter.llm_tool(name="meme_send")
+    async def meme_send_tool(self, event: AstrMessageEvent, emotion_name: str = "", keyword: str = ""):
+        """从表情包仓库挑一张表情发到当前对话（支持群聊和私聊）。
+
+        Args:
+            emotion_name(string): 可选情绪，比如 笑、开心、生气、难过、害羞、疑惑、可爱、打招呼、感谢、睡觉、震惊、好的
+            keyword(string): 可选关键词，比如 猫、摸鱼，按标签或描述筛选
+        """
+        if not bool(self._cfg("enabled", True)):
+            yield event.plain_result("表情包功能关掉了")
+            return
+        if not self._is_allowed(event):
+            yield event.plain_result("这个只有主人能让我发")
+            return
+        emo = emotion.normalize(emotion_name) if emotion_name else ""
+        if emotion_name and not emo and not keyword:
+            keyword = emotion_name
+        async for line in self._impl_send_meme(event, emo, keyword):
+            yield line
+
+    @filter.llm_tool(name="meme_list")
+    async def meme_list_tool(
+        self,
+        event: AstrMessageEvent,
+        limit: int = 10,
+        emotion_name: str = "",
+        keyword: str = "",
+    ) -> str:
+        """查看表情包仓库里有哪些表情，可按情绪或关键词筛选。
+
+        Args:
+            limit(int): 最多返回多少条，默认 10，最大 50
+            emotion_name(string): 可选情绪，比如 笑、开心、生气、难过、害羞、疑惑、可爱、打招呼、感谢、睡觉、震惊、好的
+            keyword(string): 可选关键词，按描述或标签筛选
+        """
+        if not bool(self._cfg("enabled", True)):
+            return "表情包功能关掉了"
+        if not self._is_allowed(event):
+            return "这个只有主人能看"
+        try:
+            lim = max(1, min(int(limit or 10), 50))
+        except Exception:  # noqa: BLE001
+            lim = 10
+        emo = emotion.normalize(emotion_name) if emotion_name else ""
+        kw = (keyword or "").strip().lower()
+        items = []
+        for m in self.store.all():
+            if emo and (m.emotion or "").lower() != emo:
+                continue
+            if kw:
+                haystack = " ".join(
+                    [m.id, m.desc or "", m.emotion or "", " ".join(m.tags)]
+                ).lower()
+                if kw not in haystack:
+                    continue
+            items.append(m)
+        rows = [f"表情包仓库共 {self.store.count()} 张，匹配 {len(items)} 张"]
+        if not items:
+            rows.append("没有符合条件的表情。")
+        for m in items[:lim]:
+            label = emotion.label(m.emotion) if m.emotion else "未分类"
+            extra = "；".join(x for x in ((m.desc or "").strip(), "、".join(m.tags)) if x)
+            rows.append(f"- {m.id[:8]}｜{label}" + (f"｜{extra}" if extra else ""))
+        rows.append("想发表情时请调用 meme_send 工具。")
+        return "\n".join(rows)
+
+    @filter.on_llm_request(priority=100)
+    async def on_llm_request(self, event: AstrMessageEvent, req):
+        if not bool(self._cfg("enabled", True)):
+            return
+        try:
+            count = self.store.count()
+        except Exception:
+            return
+        if count <= 0:
+            return
+        block = (
+            f"<meme_context>这里有一个可用的表情包仓库，共 {count} 张表情。"
+            "用户想发表情包时，请调用 meme_send 工具（群聊和私聊都支持）；"
+            "想先看看有哪些可选时调用 meme_list 工具。"
+            "不要用 list_stickers 或 send_sticker 判断表情库是否为空，"
+            "那是另一个独立的表情库，可能和这里不同。</meme_context>"
+        )
+        try:
+            from astrbot.core.agent.message import TextPart
+
+            if getattr(req, "extra_user_content_parts", None) is None:
+                req.extra_user_content_parts = []
+            req.extra_user_content_parts.append(TextPart(text=block))
+        except Exception:
+            if hasattr(req, "system_prompt") and isinstance(getattr(req, "system_prompt"), str):
+                req.system_prompt = (req.system_prompt + "\n\n" + block).strip()
 
     async def _impl_store(self, event: AstrMessageEvent):
         if not bool(self._cfg("enabled", True)):
