@@ -126,7 +126,7 @@ astrbot_plugin_meme/
 ## 测试
 
 ```bash
-python selfcheck.py    # 纯离线，68 项
+python selfcheck.py    # 纯离线，69 项
 python smoke_test.py   # 造 astrbot 桩，40 项
 ```
 
