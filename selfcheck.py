@@ -114,6 +114,30 @@ def main() -> int:
         check("重新读索引", fresh.count() == 3)
         check("索引字段没丢", fresh.get(picked.id).used == 1)
 
+        # 索引丢失/为空时，用图片文件自动恢复
+        recover_root = root / "recover"
+        recover_store = MemeStore(recover_root, keep=10)
+        recover_store.ensure()
+        recover_img = recover_root / "lost.png"
+        recover_img.write_bytes(fake_png(1300))
+        recover_store.add(recover_img, emotion="laugh")
+        (recover_root / "index.json").write_text(
+            '{"version": 1, "items": []}', encoding="utf-8"
+        )
+        recovered = MemeStore(recover_root, keep=10)
+        check("空索引能从图片恢复", recovered.count() == 1, f"{recovered.count()} 张")
+        check(
+            "恢复的条目有编号",
+            bool(recovered.all() and len(recovered.all()[0].id) == 16),
+        )
+        # 未加载过就 save，不能把磁盘上的索引覆盖成空
+        fresh_store = MemeStore(recover_root, keep=10)
+        fresh_store.save()
+        check(
+            "未加载就保存不会清空索引",
+            MemeStore(recover_root, keep=10).count() == 1,
+        )
+
         check("删掉一张", store.remove(img2.name and store.find_by_hash(collect.file_sha1(img2)).id))
         check("删完剩两张", store.count() == 2)
 
