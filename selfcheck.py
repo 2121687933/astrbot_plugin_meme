@@ -88,6 +88,13 @@ def main() -> int:
 
         picked = store.pick(emotion="laugh", rng=None)
         check("按情绪挑得到", picked is not None and picked.emotion == "laugh")
+        other_laugh = store.pick(emotion="laugh", rng=None, avoid_many={picked.id})
+        check("避开刚用过的图", other_laugh is not None and other_laugh.id != picked.id)
+        digest1 = collect.file_sha1(img1)
+        check("见过计数第一次为 1", store.bump_seen(digest1) == 1)
+        check("见过计数第二次为 2", store.bump_seen(digest1) == 2)
+        store.clear_seen(digest1)
+        check("收下后清掉见过记录", store.seen_count(digest1) == 0)
         fallback = store.pick(emotion="sleep")
         check("没这种情绪就退全库", fallback is not None)
         by_kw = store.pick(keyword="哭")
@@ -144,6 +151,10 @@ def main() -> int:
     check("点赞算好的", emotion.detect("点赞") == "ok", emotion.detect("点赞"))
     check("无语算疑惑", emotion.detect("无语") == "confused", emotion.detect("无语"))
     check("认不出的名字不乱猜", emotion.detect("饿了") == "", emotion.detect("饿了"))
+    check("否定词不当正情绪 不开心", emotion.detect("我不开心") == "", emotion.detect("我不开心"))
+    check("否定词不当正情绪 不好笑", emotion.detect("这个一点也不好笑") == "", emotion.detect("这个一点也不好笑"))
+    check("否定词不当正情绪 不生气", emotion.detect("你别生气") == "", emotion.detect("你别生气"))
+    check("英文整词匹配", emotion.detect("lol") == "laugh" and emotion.detect("lollipop") == "", emotion.detect("lollipop"))
 
     # ---------- 批量导入 ----------
     with tempfile.TemporaryDirectory() as td:
