@@ -14,6 +14,11 @@
     "description": "第一次见到某张表情时收下的概率，0~1。设小一点更像『只收它感兴趣的』，设 1 就全都收",
     "default": 0.15
   },
+  "interest_threshold": {
+    "type": "int",
+    "description": "同一张图重复出现到第几次后一定收藏（默认 2，也就是第二次一定收；设 0 关闭重复必收）",
+    "default": 2
+  },
   "auto_send": {
     "type": "bool",
     "description": "自动发表情：回复时看情况往消息后面贴一张合适的表情",
@@ -28,6 +33,11 @@
     "type": "int",
     "description": "同一个会话里自动发表情的最小间隔（秒），防止刷屏",
     "default": 180
+  },
+  "recent_avoid": {
+    "type": "int",
+    "description": "每个会话记住最近发过的几张表情并尽量避开（0 关闭，默认 3）",
+    "default": 3
   },
   "admin_only": {
     "type": "bool",
