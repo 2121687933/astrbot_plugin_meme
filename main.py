@@ -94,7 +94,7 @@ class ImageMessageFilter(filter.CustomFilter):
     PLUGIN_NAME,
     "大肥鱼",
     "会攒表情包，也会看场合甩一张",
-    "1.3.0",
+    "1.3.1",
 )
 class MemePlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -104,6 +104,7 @@ class MemePlugin(Star):
         self.temp_dir = self.data_dir / "temp"
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         self.store = MemeStore(self.data_dir, keep=int(self._cfg("keep_memes", DEFAULT_KEEP)))
+        self.store.load()
         self.rng = random.Random()
         self._cooldown: dict[str, float] = {}
         self._recent: dict[str, list[str]] = {}
