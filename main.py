@@ -25,17 +25,10 @@ TEMP_TTL = 1800
 
 
 def _data_root(name: str) -> Path:
-    """只使用 AstrBot 指定的插件数据目录，不在别处留数据。"""
-    try:
-        from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+    """只使用 AstrBot 提供的插件数据目录，不在别处留数据。"""
+    from astrbot.api.star import StarTools
 
-        path = Path(get_astrbot_data_path()) / "plugin_data" / name
-    except Exception:
-        from astrbot.api.star import StarTools
-
-        path = Path(StarTools.get_data_dir(name))
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return Path(StarTools.get_data_dir(name))
 
 
 def _message_chain(components):
@@ -101,7 +94,7 @@ class ImageMessageFilter(filter.CustomFilter):
     PLUGIN_NAME,
     "大肥鱼",
     "会攒表情包，也会看场合甩一张",
-    "1.2.0",
+    "1.3.0",
 )
 class MemePlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
