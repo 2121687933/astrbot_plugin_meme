@@ -13,6 +13,7 @@ from pathlib import Path
 INDEX_NAME = "index.json"
 SEEN_NAME = "seen.json"
 SEEN_LIMIT = 3000
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 
 
 def now() -> float:
@@ -100,11 +101,42 @@ class MemeStore:
                 meme = Meme.from_dict(row)
                 if meme.id and (self.files / meme.file).is_file():
                     items.append(meme)
+        if not items:
+            items = self._recover_from_files()
+            if items:
+                self._items = items
+                self._loaded = True
+                self.save()
+                return self._items
         self._items = items
         self._loaded = True
         return self._items
 
+    def _recover_from_files(self) -> list[Meme]:
+        """索引为空但图片还在时，按图片文件重建索引。"""
+        items: list[Meme] = []
+        if not self.files.is_dir():
+            return items
+        for path in sorted(self.files.iterdir()):
+            if not path.is_file() or path.suffix.lower() not in IMAGE_SUFFIXES:
+                continue
+            try:
+                added = path.stat().st_mtime
+            except OSError:
+                added = now()
+            items.append(
+                Meme(
+                    id=path.stem,
+                    file=path.name,
+                    source="recovered",
+                    added=float(added),
+                )
+            )
+        return items
+
     def save(self) -> None:
+        if not self._loaded:
+            self.load()
         if self._defer:
             self._dirty = True
             return
